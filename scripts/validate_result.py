@@ -7,7 +7,9 @@ reported for manual review instead of being treated as validated.
 
 import argparse
 import json
+import os
 import sys
+import tempfile
 from pathlib import Path
 
 TYPE_NAMES = {
@@ -58,6 +60,19 @@ def normalize_type(value):
     return TYPE_NAMES.get(value.strip().casefold().rstrip("."))
 
 
+SUPPORTED_SCHEMA_KEYS = {"type", "title", "description", "default", "examples", "required"}
+
+
+def schema_constraint_warnings(name, specification):
+    if not isinstance(specification, dict):
+        return []
+    unsupported = sorted(set(specification) - SUPPORTED_SCHEMA_KEYS)
+    return [
+        "Field '{}' has unsupported schema constraint '{}'; manual review is required".format(name, key)
+        for key in unsupported
+    ]
+
+
 def contract_fields(contract):
     """Return (field specifications, warnings); each spec has name/type/required."""
     warnings = []
@@ -86,12 +101,20 @@ def contract_fields(contract):
     if not isinstance(contract, dict):
         return fields, ["Unsupported output_contract type; manual contract review is required"]
     if isinstance(contract.get("properties"), dict):
-        required_names = set(contract.get("required", []))
+        required_raw = contract.get("required", [])
+        if isinstance(required_raw, list) and all(isinstance(item, str) for item in required_raw):
+            required_names = set(required_raw)
+        else:
+            required_names = set()
+            warnings.append("JSON-Schema-like required must be an array of field names; manual review is required")
+        if "additionalProperties" in contract:
+            warnings.append("additionalProperties is not enforced; manual review is required")
         for name, specification in contract["properties"].items():
             if isinstance(specification, dict):
                 field_type = normalize_type(specification.get("type"))
                 if field_type is None and specification.get("type") is not None:
                     warnings.append("Unsupported type for output field '{}'".format(name))
+                warnings.extend(schema_constraint_warnings(name, specification))
             else:
                 field_type = normalize_type(specification)
             fields.append(
@@ -123,6 +146,7 @@ def contract_fields(contract):
             required = specification.get("required", True) is not False
             if field_type is None and specification.get("type") is not None:
                 warnings.append("Unsupported type for output field '{}'".format(name))
+            warnings.extend(schema_constraint_warnings(name, specification))
         else:
             field_type = normalize_type(specification)
             required = True
@@ -156,6 +180,30 @@ def matches_type(value, expected):
     return False
 
 
+def paths_alias(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return os.path.samefile(str(first), str(second))
+    except (OSError, ValueError):
+        return False
+
+
+def atomic_write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
+
+
 def inside_output(path, output_root):
     try:
         path.resolve().relative_to(output_root.resolve())
@@ -169,6 +217,19 @@ def resolve_output_path(value, output_root):
     if not path.is_absolute():
         path = output_root / path
     return path.resolve()
+
+
+def uncertainty_entries(value):
+    if isinstance(value, list):
+        return [item for item in value if isinstance(item, dict)]
+    if isinstance(value, dict):
+        for key in ("items", "uncertainties", "entries"):
+            if isinstance(value.get(key), list):
+                return [item for item in value[key] if isinstance(item, dict)]
+        if any(key in value for key in ("blocking", "severity", "code", "type")):
+            return [value]
+        return [item for item in value.values() if isinstance(item, dict)]
+    return []
 
 
 def validate_result(case, result, output_root):
@@ -236,7 +297,17 @@ def validate_result(case, result, output_root):
         if isinstance(result.get(name), str) and result[name].strip():
             artifact_paths.append(result[name])
     for name, value in result.items():
-        if name in ("sources", "changes", "main_result", "result"):
+        if name in ("sources", "changes"):
+            continue
+        if name in ("main_result", "result"):
+            if (
+                isinstance(value, str)
+                and "\n" not in value
+                and len(value) < 1024
+                and Path(value.strip()).suffix.casefold()
+                in (".md", ".txt", ".docx", ".json", ".bib", ".ris", ".enw", ".pdf", ".png", ".pptx", ".odt", ".odp")
+            ):
+                artifact_paths.append(value)
             continue
         if isinstance(value, str) and (
             name.endswith("_file")
@@ -267,6 +338,16 @@ def validate_result(case, result, output_root):
             error("artifact_not_found", value)
         else:
             existing_artifacts += 1
+    office_outputs = [
+        value for value in artifact_paths
+        if Path(value).suffix.casefold() in (".docx", ".pptx", ".odt", ".odp")
+    ]
+    preview_outputs = [
+        value for value in artifact_paths
+        if Path(value).suffix.casefold() in (".pdf", ".png", ".jpg", ".jpeg")
+    ]
+    if status == "success" and office_outputs and not preview_outputs:
+        error("office_preview_missing", "Successful Office/slide outputs must declare a real PDF or PNG/JPEG preview artifact")
     main_result = next(
         (
             result[name]
@@ -275,7 +356,7 @@ def validate_result(case, result, output_root):
         ),
         None,
     )
-    if not artifact_paths and main_result is None:
+    if not artifact_paths and main_result is None and status != "failed":
         error("no_main_result_or_artifacts", "Provide a main result or at least one explicit artifact path")
     elif artifact_paths and not existing_artifacts and status != "failed":
         error("no_usable_artifact", "No declared artifact exists under the output root")
@@ -284,12 +365,11 @@ def validate_result(case, result, output_root):
     uncertainty = result.get("uncertainty")
     if status == "success" and sources in ([], {}, None):
         error("empty_sources_on_success", "A successful citation result needs traceable sources")
-    if status == "success" and isinstance(uncertainty, list):
+    if status == "success":
         blocking = [
             item
-            for item in uncertainty
-            if isinstance(item, dict)
-            and (item.get("blocking") is True or item.get("severity") in ("error", "blocking"))
+            for item in uncertainty_entries(uncertainty)
+            if item.get("blocking") is True or item.get("severity") in ("error", "blocking")
         ]
         if blocking:
             error("blocking_uncertainty_on_success", blocking)
@@ -321,13 +401,12 @@ def main(argv=None):
     try:
         case = load_object(args.case, "case")
         result = load_object(args.result, "result")
+        for input_path in (args.case, args.result):
+            if paths_alias(args.report, input_path):
+                raise ValueError("Validation report must not alias input '{}'".format(input_path))
         report = validate_result(case, result, args.output_root)
-        args.report.parent.mkdir(parents=True, exist_ok=True)
-        args.report.write_text(
-            json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        report_data = (json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        atomic_write_bytes(args.report, report_data)
     except (OSError, ValueError) as exc:
         print("validate_result: {}".format(exc), file=sys.stderr)
         return 1

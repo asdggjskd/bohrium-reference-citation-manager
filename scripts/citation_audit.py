@@ -10,8 +10,10 @@ import argparse
 import hashlib
 import html
 import json
+import os
 import re
 import sys
+import tempfile
 import unicodedata
 import zipfile
 from collections import defaultdict
@@ -22,6 +24,12 @@ AUDIT_SCHEMA_VERSION = "1.0"
 DOI_RE = re.compile(r"10\.\d{4,9}/[^\s<>\"]+", re.IGNORECASE)
 REFERENCE_HEADING_RE = re.compile(
     r"^(?:references|bibliography|reference list|参考文献|参考文献列表|文献目录)$",
+    re.IGNORECASE,
+)
+POST_REFERENCE_HEADING_RE = re.compile(
+    r"^(?:appendix(?:\s+[a-z0-9]+)?|appendices|supplementary(?:\s+material|s)?|"
+    r"notes?|endnotes?|figure captions?|table captions?|acknowledg(?:e)?ments?|"
+    r"附录(?:\s*[A-Z0-9一二三四五六七八九十]+)?|补充材料|注释|尾注|图注|表注|致谢)$",
     re.IGNORECASE,
 )
 NUMERIC_RE = re.compile(
@@ -36,6 +44,30 @@ SUPERSCRIPT_RE = re.compile(
 
 def sha256_bytes(data):
     return hashlib.sha256(data).hexdigest()
+
+
+def paths_alias(first, second):
+    if first.resolve() == second.resolve():
+        return True
+    try:
+        return os.path.samefile(str(first), str(second))
+    except (OSError, ValueError):
+        return False
+
+
+def atomic_write_bytes(path, data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    descriptor, temporary_name = tempfile.mkstemp(prefix="." + path.name + ".", suffix=".tmp", dir=str(path.parent))
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as handle:
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(str(temporary), str(path))
+    finally:
+        if temporary.exists():
+            temporary.unlink()
 
 
 def clean_value(value):
@@ -66,6 +98,26 @@ def normalize_title(value):
         return None
     value = unicodedata.normalize("NFKC", value.replace("{", "").replace("}", ""))
     return "".join(ch for ch in value.casefold() if ch.isalnum()) or None
+
+
+def normalize_work_type(value):
+    normalized = normalize_title(value)
+    aliases = {
+        "article": "journal_article",
+        "journalarticle": "journal_article",
+        "jour": "journal_article",
+        "book": "book",
+        "wholebook": "book",
+        "inproceedings": "conference_paper",
+        "conferencepaper": "conference_paper",
+        "cproc": "conference_paper",
+        "phdthesis": "thesis",
+        "mastersthesis": "thesis",
+        "thes": "thesis",
+        "techreport": "report",
+        "rprt": "report",
+    }
+    return aliases.get(normalized, normalized)
 
 
 def normalize_person(value):
@@ -223,10 +275,31 @@ def heading_title(line):
     return title.rstrip(":：").strip()
 
 
+def mask_markdown_code(lines):
+    """Blank fenced/inline code while preserving line and column positions."""
+    masked_lines = []
+    fence = None
+    for line in lines:
+        fence_match = re.match(r"^\s{0,3}(`{3,}|~{3,})", line)
+        if fence is not None:
+            masked_lines.append(" " * len(line))
+            if fence_match and fence_match.group(1)[0] == fence[0] and len(fence_match.group(1)) >= fence[1]:
+                fence = None
+            continue
+        if fence_match:
+            marker = fence_match.group(1)
+            fence = (marker[0], len(marker))
+            masked_lines.append(" " * len(line))
+            continue
+        masked_lines.append(re.sub(r"(`+)([^\n]*?)\1", lambda match: " " * len(match.group(0)), line))
+    return masked_lines
+
+
 def split_manuscript(lines):
+    structural_lines = mask_markdown_code(lines)
     reference_start = None
     markdown_level = None
-    for index, line in enumerate(lines):
+    for index, line in enumerate(structural_lines):
         markdown = re.match(r"^\s*(#{1,6})\s+", line)
         title = heading_title(line)
         if REFERENCE_HEADING_RE.fullmatch(title):
@@ -236,11 +309,22 @@ def split_manuscript(lines):
     if reference_start is None:
         return lines, [], None, list(range(1, len(lines) + 1))
     end = len(lines)
+    boundary = "markdown_level_or_document_end" if markdown_level is not None else "unverified_plain_text_to_document_end"
     if markdown_level is not None:
         for index in range(reference_start + 1, len(lines)):
-            match = re.match(r"^\s*(#{1,6})\s+", lines[index])
+            match = re.match(r"^\s*(#{1,6})\s+", structural_lines[index])
             if match and len(match.group(1)) <= markdown_level:
                 end = index
+                boundary = "markdown_level"
+                break
+    else:
+        # Plain text and the current DOCX text adapter do not expose reliable
+        # outline levels. Recognize only explicit post-reference headings; never
+        # claim arbitrary trailing text was audited when no boundary is known.
+        for index in range(reference_start + 1, len(lines)):
+            if POST_REFERENCE_HEADING_RE.fullmatch(heading_title(structural_lines[index])):
+                end = index
+                boundary = "recognized_post_reference_heading"
                 break
     body_lines = lines[:reference_start] + lines[end:]
     body_line_numbers = list(range(1, reference_start + 1)) + list(
@@ -253,7 +337,8 @@ def split_manuscript(lines):
             "heading_line": reference_start + 1,
             "heading": lines[reference_start].strip(),
             "end_line": end,
-            "post_reference_content_audited": end < len(lines),
+            "boundary": boundary,
+            "post_reference_content_audited": end < len(lines) and boundary != "unverified_plain_text_to_document_end",
         },
         body_line_numbers,
     )
@@ -420,6 +505,7 @@ def records_from_tags(tagged, source_file, kind):
                 "doi": first_tag(item, "%R"),
                 "url": first_tag(item, "%U"),
             }
+        fields["original_tags"] = {tag: list(values) for tag, values in item.items()}
         raw = "\n".join(
             "{}  - {}".format(tag, value) if kind == "ris" else "{} {}".format(tag, value)
             for tag, values in item.items()
@@ -568,8 +654,10 @@ def citation_occurrences(body_lines, line_numbers=None):
     line_numbers = line_numbers or list(range(1, len(body_lines) + 1))
     if len(line_numbers) != len(body_lines):
         raise ValueError("Internal line-number mapping length mismatch")
-    for line_index, line in enumerate(body_lines, 1):
+    masked_lines = mask_markdown_code(body_lines)
+    for line_index, line in enumerate(masked_lines, 1):
         original_line = line_numbers[line_index - 1]
+        source_line = body_lines[line_index - 1]
         superscript_spans = []
         matches = []
         for match in SUPERSCRIPT_RE.finditer(line):
@@ -590,7 +678,7 @@ def citation_occurrences(body_lines, line_numbers=None):
                     "line": original_line,
                     "column": match.start() + 1,
                     "numbers": numbers,
-                    "context": line.strip()[:300],
+                    "context": source_line.strip()[:300],
                 }
             )
     return occurrences, problems
@@ -618,7 +706,7 @@ def duplicate_candidates(records, scope):
             if item["authors"]
         }
         work_types = {
-            normalize_title(item["type"])
+            normalize_work_type(item["type"])
             for item in members
             if item["type"]
         }
@@ -771,6 +859,8 @@ def build_audit(manuscript_path, library_paths):
             record["source_record_id"] = source_record_id
             libraries.append(record)
     occurrences, citation_problems = citation_occurrences(body_lines, body_line_numbers)
+    for index, occurrence in enumerate(occurrences, 1):
+        occurrence["occurrence_id"] = "citation:{:04d}".format(index)
     crosswalk = reconcile_embedded_with_library(embedded, libraries)
     canonical_by_number = {
         item["reference_number"]: item["canonical_record_id"] for item in crosswalk
@@ -798,6 +888,7 @@ def build_audit(manuscript_path, library_paths):
     expected_order = list(range(1, len(first_appearance) + 1))
     order_mismatch = bool(available_numbers) and first_appearance != expected_order
     issues = []
+    post_reference_coverage = reference_section is None or reference_section["boundary"] != "unverified_plain_text_to_document_end"
 
     def add_issue(code, severity, details, locator=None):
         item = {"code": code, "severity": severity, "details": details}
@@ -810,6 +901,12 @@ def build_audit(manuscript_path, library_paths):
             "no_numeric_citations_detected",
             "warning",
             "No bracketed or HTML-superscript numeric markers were found; author-date and other styles require Agent review.",
+        )
+    if not post_reference_coverage:
+        add_issue(
+            "post_reference_boundary_unverified",
+            "warning",
+            "Plain-text/DOCX reference content has no recognized following-section boundary; inspect appendices, notes and captions with actual document tools.",
         )
     for problem in citation_problems:
         add_issue("invalid_numeric_marker", "error", problem["problem"], "line {}".format(problem["line"]))
@@ -897,13 +994,18 @@ def build_audit(manuscript_path, library_paths):
     error_count = sum(issue["severity"] == "error" for issue in issues)
     warning_count = sum(issue["severity"] == "warning" for issue in issues)
     review_count = sum(issue["severity"] == "review" for issue in issues)
+    unresolved_crosswalk_count = sum(
+        item["status"] not in ("doi_and_title_match", "doi_match")
+        for item in crosswalk
+    )
+    resolved_gate_passed = bool(embedded) and len(crosswalk) == len(embedded) and unresolved_crosswalk_count == 0
     return {
         "audit_schema_version": AUDIT_SCHEMA_VERSION,
         "audit_status": "completed",
         "semantic_verification": "not_performed_by_script",
         "coverage": {
             "numeric_citation_text": True,
-            "content_after_reference_section": True,
+            "content_after_reference_section": post_reference_coverage,
             "manuscript_library_crosswalk": bool(crosswalk),
             "docx_main_document_only": manuscript_path.suffix.casefold() == ".docx",
             "native_docx_formatting_and_fields": False,
@@ -934,6 +1036,8 @@ def build_audit(manuscript_path, library_paths):
             "embedded_reference_count": len(embedded),
             "library_record_count": len(libraries),
             "duplicate_candidate_group_count": len(groups),
+            "unresolved_crosswalk_count": unresolved_crosswalk_count,
+            "resolved_gate_passed": resolved_gate_passed,
             "error_count": error_count,
             "warning_count": warning_count,
             "review_count": review_count,
@@ -951,6 +1055,11 @@ def main(argv=None):
         action="store_true",
         help="Return exit code 2 when the completed audit contains error-severity issues.",
     )
+    parser.add_argument(
+        "--require-resolved",
+        action="store_true",
+        help="Return exit code 2 when any embedded reference lacks a unique DOI-based library mapping.",
+    )
     args = parser.parse_args(argv)
     try:
         if not args.manuscript.is_file():
@@ -958,13 +1067,12 @@ def main(argv=None):
         for library in args.library:
             if not library.is_file():
                 raise ValueError("Library does not exist or is not a file: {}".format(library))
+        for input_path in [args.manuscript] + list(args.library):
+            if paths_alias(args.output, input_path):
+                raise ValueError("Audit output must not alias an input file: {}".format(input_path))
         audit = build_audit(args.manuscript, args.library)
-        args.output.parent.mkdir(parents=True, exist_ok=True)
-        args.output.write_text(
-            json.dumps(audit, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-            encoding="utf-8",
-            newline="\n",
-        )
+        output_data = (json.dumps(audit, ensure_ascii=False, indent=2, sort_keys=True) + "\n").encode("utf-8")
+        atomic_write_bytes(args.output, output_data)
     except (OSError, ValueError, json.JSONDecodeError, zipfile.BadZipFile) as exc:
         print("citation_audit: {}".format(exc), file=sys.stderr)
         return 1
@@ -977,6 +1085,8 @@ def main(argv=None):
         )
     )
     if args.strict and audit["summary"]["error_count"]:
+        return 2
+    if args.require_resolved and not audit["summary"]["resolved_gate_passed"]:
         return 2
     return 0
 

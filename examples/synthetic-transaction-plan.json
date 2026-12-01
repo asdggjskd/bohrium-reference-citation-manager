@@ -1,0 +1,42 @@
+{
+  "plan_schema_version": "1.0",
+  "example_only": true,
+  "base_sha256": "674d059fc45bab52b9f07877ef79f3341ccd7a6f7d007bb9e21656f71a917c25",
+  "operations": [],
+  "number_mapping": {
+    "1": 2,
+    "2": 1,
+    "3": 1
+  },
+  "bibliography": [
+    {
+      "number": 1,
+      "text": "Example, Alice, & Example, Bob. Synthetic Study Alpha[J]. Journal of Synthetic Examples, 2024, 1(1): 1-2. DOI: 10.0000/synthetic-alpha.",
+      "record_id": "canonical-synthetic-alpha"
+    },
+    {
+      "number": 2,
+      "text": "Example, Bella. Synthetic Study Beta[J]. Journal of Synthetic Examples, 2025, 2(1): 3-4. DOI: 10.0000/synthetic-beta.",
+      "record_id": "canonical-synthetic-beta"
+    }
+  ],
+  "dedup_decisions": [
+    {
+      "record_ids": ["embedded:2", "embedded:3"],
+      "keep": "embedded:2",
+      "canonical_record_id": "canonical-synthetic-alpha",
+      "evidence": "Same normalized synthetic DOI with compatible title, author, year and work type.",
+      "reason": "Merge only the explicitly identified synthetic duplicate and retain both source locators."
+    }
+  ],
+  "claim_source_map": [
+    {
+      "claim_id": "synthetic-transaction-claim",
+      "record_id": "canonical-synthetic-alpha",
+      "support_status": "background",
+      "evidence_depth": "synthetic_fixture",
+      "full_text_checked": false,
+      "reason": "Interface demonstration only; no scientific truth claim is made."
+    }
+  ]
+}
