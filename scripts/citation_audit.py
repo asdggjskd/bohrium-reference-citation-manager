@@ -237,16 +237,58 @@ def read_docx_lines(path):
     except ElementTree.ParseError as exc:
         raise ValueError("Invalid DOCX document XML: {}".format(exc)) from exc
     namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    paragraph_tag = namespace + "p"
+    run_tag = namespace + "r"
+
+    def direct_runs(node):
+        for child in node:
+            if child.tag == paragraph_tag:
+                continue
+            if child.tag == run_tag:
+                yield child
+            else:
+                yield from direct_runs(child)
+
     lines = []
-    for paragraph in root.iter(namespace + "p"):
+    for paragraph in root.iter(paragraph_tag):
         pieces = []
-        for node in paragraph.iter():
-            if node.tag == namespace + "t" and node.text:
-                pieces.append(node.text)
-            elif node.tag == namespace + "tab":
-                pieces.append("\t")
-            elif node.tag in (namespace + "br", namespace + "cr"):
-                pieces.append("\n")
+        superscript_parts = []
+
+        def flush_superscript():
+            if superscript_parts:
+                pieces.append("<sup>" + "".join(superscript_parts) + "</sup>")
+                superscript_parts.clear()
+
+        for run in direct_runs(paragraph):
+            run_pieces = []
+            for node in run.iter():
+                if node.tag == namespace + "t" and node.text:
+                    run_pieces.append(node.text)
+                elif node.tag == namespace + "tab":
+                    run_pieces.append("\t")
+                elif node.tag in (namespace + "br", namespace + "cr"):
+                    run_pieces.append("\n")
+            run_text = "".join(run_pieces)
+            if not run_text:
+                continue
+            properties = run.find(namespace + "rPr")
+            alignment = properties.find(namespace + "vertAlign") if properties is not None else None
+            is_superscript = (
+                alignment is not None
+                and alignment.get(namespace + "val", "").casefold() == "superscript"
+            )
+            if is_superscript:
+                if (
+                    superscript_parts
+                    and superscript_parts[-1].rstrip().endswith("]")
+                    and run_text.lstrip().startswith("[")
+                ):
+                    flush_superscript()
+                superscript_parts.append(run_text)
+            else:
+                flush_superscript()
+                pieces.append(run_text)
+        flush_superscript()
         text = "".join(pieces)
         lines.extend(text.splitlines() or [""])
     return lines
@@ -962,7 +1004,7 @@ def build_audit(manuscript_path, library_paths):
         add_issue(
             "docx_partial_coverage",
             "warning",
-            "Only word/document.xml text was audited. Native superscript formatting, fields, headers, footnotes, endnotes, comments, and tracked changes require separate inspection; strict exit zero alone cannot justify case success.",
+            "Only word/document.xml text and directly formatted w:vertAlign=superscript runs were audited. Character-style superscript, fields, headers, footnotes, endnotes, comments, tracked changes and other native formatting require separate inspection; strict exit zero alone cannot justify case success.",
         )
     groups = duplicate_candidates(libraries, "library") + duplicate_candidates(embedded, "embedded")
     for group in groups:
@@ -1008,6 +1050,7 @@ def build_audit(manuscript_path, library_paths):
             "content_after_reference_section": post_reference_coverage,
             "manuscript_library_crosswalk": bool(crosswalk),
             "docx_main_document_only": manuscript_path.suffix.casefold() == ".docx",
+            "docx_direct_superscript_runs": manuscript_path.suffix.casefold() == ".docx",
             "native_docx_formatting_and_fields": False,
             "author_date_and_footnote_semantics": False,
             "claim_source_semantics": False,

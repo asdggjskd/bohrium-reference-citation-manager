@@ -43,15 +43,15 @@ description: "Use when a manuscript or draft and a reference library/list are pr
 
 ## 5. 最终复核与完成条件
 
-1. 改稿后运行审计并保存 `/app/work/citation_audit.after.json`，不得覆盖 before 证据。数字编码且任务要求文末—文献库唯一映射时，增加 `--strict --require-resolved`；歧义、仅编号匹配或未映射条目不能作为已完成映射。非数字制由 Agent 按实际样式完成等价复核。
-2. `/app/output` 至少包含合同主产物、`result.json` 和最终 `audit.json`。最终审计包含 `input_manifest`、六动作覆盖表、`claim_source_map`、`dedup_decisions`、`number_mapping`、`changes`、`final_checks` 以及 before/after 原始审计引用；稳定 `claim_id`、`record_id` 关联各记录。空列表须在覆盖表给出无需变更或不适用的合同依据。
+1. 改稿后运行审计并保存 `/app/work/citation_audit.after.json`，不得覆盖 before 证据。数字编码且任务要求文末—文献库唯一映射时，增加 `--strict --require-resolved`；歧义、仅编号匹配或未映射条目不能作为已完成映射。非数字制由 Agent 按实际样式完成等价复核。随后用 `scripts/compare_citation_audits.py` 比较 before/after；若使用事务脚本，必须同时传入事务报告，验证 `source_sha256=before 稿件哈希` 且 `output_sha256=after 稿件哈希`。比较结果保存为 `/app/work/citation-comparison.json`，只陈述实测结构变化，不据此宣称语义正确或优于基础 Agent。
+2. `/app/output` 至少包含合同主产物、`result.json` 和最终 `audit.json`。最终审计包含 `input_manifest`、六动作覆盖表、`claim_source_map`、`dedup_decisions`、`number_mapping`、`changes`、`final_checks`、`before_after_metrics` 以及 before/after 原始审计和比较结果引用；稳定 `claim_id`、`record_id` 关联各记录。空列表须在覆盖表给出无需变更或不适用的合同依据。
 3. `result.json` 保留全部原始 `output_contract` 字段及类型，并在顶层包含 `case_id`、`status`、主结果/产物路径、`sources`、`uncertainty`、`changes`。运行 `scripts/validate_result.py` 核对实际合同、产物存在性、输出目录及状态语义；不支持的合同表达必须人工复核。
 4. `success` 仅用于全部**任务要求**动作与产物完成、必需引用可解析且无必需范围内的阻断问题。可选或未要求的全文检索未完成，不自动导致 `partial`，但须标明证据深度。仍有必需来源未核验、归并歧义、格式损失或材料缺口时为 `partial`；没有可用主产物时为 `failed`。
 5. 最终检查：要求动作均完成；全部章节和引用点已处理；每个被引编号恰能解析到一个规范条目（一个标记可含多个编号）；无未解释的孤立条目；编号连续且首次出现顺序正确；原条目均有处置；样式统一；论断支持状态有证据范围；所有改动可回溯；合同字段、路径与实际产物一致。
-6. 文本类输入可重复运行审计和事务示例比较确定性。DOCX 主文档脚本的零退出不覆盖原生上标、域、页眉页脚、脚注/尾注和修订痕迹；这些区域须实际检查或列入限制。最终回复只概述真实产物、完成数量、核验范围和剩余确认项，不把本地检查写成平台评分。
+6. 文本类输入可重复运行审计和事务示例比较确定性。DOCX 审计会将主文档中直接以 `w:vertAlign=superscript` 格式化的相邻 run 合并标为 `<sup>`，并避免文本框嵌套段落重复计数；字符样式上标、域、页眉页脚、脚注/尾注、修订痕迹和其他原生格式仍须实际检查或列入限制。最终回复只概述真实产物、完成数量、核验范围和剩余确认项，不把本地检查写成平台评分。
 
 ## 6. 最小调用示例与边界
 
-`examples/synthetic-transaction-before.md`、`synthetic-transaction-plan.json` 和 `synthetic-transaction-expected.md` 展示同 DOI 合成条目归并、原子重排及同步文献表；均为明确标注的合成接口示例，不是正式案例结果。调用和结果结构见 `references/usage.md`。
+`examples/synthetic-transaction-before.md`、`synthetic-transaction-plan.json` 和 `synthetic-transaction-expected.md` 展示同 DOI 合成条目归并、原子重排及同步文献表；均为明确标注的合成接口示例，不是正式案例结果。调用和结果结构见 `references/usage.md`。`tests/smoke_test.py` 是随 Skill 分发的便携式合成回归题集，可在安装目录外通过 `python /skills/weekly-skill/tests/smoke_test.py` 独立复核。
 
 本 Skill 不保证对付费全文、损坏文件或未公开元数据完成真实性核验。确定性工具不替代作品关系、全文语义或目标期刊最终排版判断；不支持的区域必须保留为具体限制。

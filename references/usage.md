@@ -41,7 +41,7 @@ python /skills/weekly-skill/scripts/apply_citation_plan.py \
   --report /app/work/citation-transaction.json
 ```
 
-工具先验证所有条件，再一次性生成新稿；失败返回 1 且不提交新主稿，原稿不会被覆盖。源文件、计划、主稿与报告必须是不同的非别名路径，主稿和报告均通过临时文件原子替换；报告提交失败时恢复原输出。Markdown 围栏代码和行内代码不参与编号替换。纯文本参考文献区若没有可识别的后续章节边界，事务脚本会拒绝重建，以免截断附录或其他尾部内容。著者—出版年、脚注、DOCX 和不支持的文本结构须用实际文档工具执行等价计划，不得强行套用此脚本。
+工具先验证所有条件，再一次性生成新稿；失败返回 1 且不提交新主稿，原稿不会被覆盖。源文件、计划、主稿与报告必须是不同的非别名路径，主稿和报告均通过临时文件原子替换；报告提交失败时恢复原输出。一致的 LF 或 CRLF 输入均受支持，输出保留原换行风格；混合换行或孤立回车会被拒绝。Markdown 围栏代码和行内代码不参与编号替换。纯文本参考文献区若没有可识别的后续章节边界，事务脚本会拒绝重建，以免截断附录或其他尾部内容。著者—出版年、脚注、DOCX 和不支持的文本结构须用实际文档工具执行等价计划，不得强行套用此脚本。
 
 ## 3. 修改后复核与合同校验
 
@@ -63,7 +63,30 @@ python /skills/weekly-skill/scripts/validate_result.py \
 
 结果校验器返回码 0 表示已识别规则下无错误，2 表示合同或产物错误，1 表示无法读取输入。`manual_review_required=true` 时仍须人工核对描述性合同。`partial` 必须给出具体限制；声明的产物必须真实存在且位于输出目录；成功的 Office 输出还须声明真实预览产物。
 
-## 4. 最小合成事务示例（不是正式案例结果）
+## 4. 前后对照、哈希链与便携测试
+
+对同一修改流程的 before/after 审计运行：
+
+```bash
+python /skills/weekly-skill/scripts/compare_citation_audits.py \
+  --before /app/work/citation_audit.before.json \
+  --after /app/work/citation_audit.after.json \
+  --transaction /app/work/citation-transaction.json \
+  --output /app/work/citation-comparison.json \
+  --require-after-clean
+```
+
+`--transaction` 在使用事务脚本时必传。比较器验证事务源稿哈希与 before 稿件一致、事务输出哈希与 after 稿件一致，再报告引用点、条目、重复候选、错误和未解析映射的实测差值。手工或 DOCX 编辑没有事务报告时可省略该参数，但 `transaction_link.verified=null`，不得声称存在脚本验证的因果链。`--require-after-clean` 只要求 after 的结构错误数为 0，不代表语义或任务整体成功。比较输出不得覆盖任何输入。
+
+随附便携式合成测试只依赖 Python 标准库，从任意当前目录运行：
+
+```bash
+python /skills/weekly-skill/tests/smoke_test.py
+```
+
+测试覆盖代表性审计、精确事务输出、before—事务—after 哈希链、DOCX 直接格式化上标、CRLF 保留、过期计划拒绝和真实产物合同校验。测试使用临时目录，不修改 Skill 或 `/input`。
+
+## 5. 最小合成事务示例（不是正式案例结果）
 
 以下三个文件均为明确标注的合成接口示例：
 
@@ -122,12 +145,13 @@ python /skills/weekly-skill/scripts/apply_citation_plan.py \
 }
 ```
 
-实际运行必须并入原 `output_contract` 的全部字段；最终 `audit.json` 还应包含 `input_manifest`、六动作覆盖表、`claim_source_map`、`dedup_decisions`、`number_mapping`、`changes`、`final_checks` 和 before/after 审计引用。不得复制此示例作为正式答案。
+实际运行必须并入原 `output_contract` 的全部字段；最终 `audit.json` 还应包含 `input_manifest`、六动作覆盖表、`claim_source_map`、`dedup_decisions`、`number_mapping`、`changes`、`final_checks`、`before_after_metrics` 和 before/after 审计及比较结果引用。不得复制此示例作为正式答案。
 
 ## 支持范围
 
-- 审计脚本读取 UTF-8 Markdown/文本、DOCX 主文档 XML、BibTeX、RIS、EndNote 标签格式和常见 JSON 记录数组。
-- 事务脚本仅处理带可识别参考文献标题的数字编码 UTF-8 Markdown/文本；不执行语义判断，不支持直接改写 DOCX。
+- 审计脚本读取 UTF-8 Markdown/文本、DOCX 主文档 XML、BibTeX、RIS、EndNote 标签格式和常见 JSON 记录数组；DOCX 仅将主文档中直接以 `w:vertAlign=superscript` 格式化的 run 转换为 `<sup>`，字符样式上标仍需另行检查。
+- 事务脚本仅处理带可识别参考文献标题、使用一致 LF 或 CRLF 的数字编码 UTF-8 Markdown/文本；输出保留换行风格，不执行语义判断，不支持直接改写 DOCX。
+- 比较脚本生成结构指标差值，并在提供事务报告时验证 before—事务—after 的稿件哈希链；不推断科学结论或相对基础 Agent 的质量增益。
 - PDF、复杂 Office 域代码、修订痕迹、脚注/尾注、CNKI 非标准导出和大型二进制文献库需由运行环境的实际解析工具处理。
 - 纯文本/DOCX 未识别到参考文献后的明确章节边界时，审计会报告 `post_reference_boundary_unverified`；不得声称附录或图注已覆盖。
 - 数字编号可自动检查；著者—出版年及脚注的语义对齐仍需 Agent 按实际样式完成。

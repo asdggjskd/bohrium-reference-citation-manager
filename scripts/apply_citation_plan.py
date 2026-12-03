@@ -26,6 +26,17 @@ from citation_audit import (
 )
 
 
+def normalize_plan_text(value, label):
+    if not isinstance(value, str):
+        raise ValueError("{} must be a string".format(label))
+    crlf_count = value.count("\r\n")
+    if value.count("\r") != crlf_count:
+        raise ValueError("{} contains isolated carriage returns".format(label))
+    if crlf_count and value.count("\n") != crlf_count:
+        raise ValueError("{} mixes LF and CRLF line endings".format(label))
+    return value.replace("\r\n", "\n")
+
+
 def positive_int_mapping(value):
     if not isinstance(value, dict) or not value:
         raise ValueError("number_mapping must be a nonempty object of old positive integers to new positive integers")
@@ -111,7 +122,7 @@ def bibliography_records(plan, target_numbers):
         if not isinstance(item, dict) or isinstance(item.get("number"), bool) or not isinstance(item.get("number"), int):
             raise ValueError("bibliography entry {} needs an integer number".format(index))
         number = item["number"]
-        text = item.get("text")
+        text = normalize_plan_text(item.get("text"), "bibliography entry {} text".format(index))
         if number < 1 or number in by_number or not isinstance(text, str) or not text.strip():
             raise ValueError("bibliography entry {} has a duplicate number or empty text".format(index))
         if re.match(r"^\s*(?:\[\d+\]|\d+[.)、])", text):
@@ -135,10 +146,17 @@ def apply_plan(source, output, plan):
         original = source_data.decode("utf-8-sig")
     except UnicodeDecodeError as exc:
         raise ValueError("Source manuscript is not UTF-8: {}".format(exc)) from exc
-    if "\r" in original:
-        raise ValueError("Source must use LF line endings for a reproducible transaction")
+    crlf_count = original.count("\r\n")
+    carriage_returns = original.count("\r")
+    line_feeds = original.count("\n")
+    if carriage_returns != crlf_count:
+        raise ValueError("Source contains isolated carriage returns; use consistent LF or CRLF line endings")
+    if crlf_count and line_feeds != crlf_count:
+        raise ValueError("Source mixes LF and CRLF line endings; normalize explicitly before planning")
+    newline_style = "crlf" if crlf_count else "lf"
+    normalized_original = original.replace("\r\n", "\n")
 
-    text = original
+    text = normalized_original
     operations = plan.get("operations", [])
     if not isinstance(operations, list):
         raise ValueError("operations must be an array")
@@ -146,8 +164,8 @@ def apply_plan(source, output, plan):
     for index, operation in enumerate(operations, 1):
         if not isinstance(operation, dict) or operation.get("action") != "replace_text":
             raise ValueError("operation {} must be an object with action=replace_text".format(index))
-        expected = operation.get("expected")
-        replacement = operation.get("replacement")
+        expected = normalize_plan_text(operation.get("expected"), "operation {} expected".format(index))
+        replacement = normalize_plan_text(operation.get("replacement"), "operation {} replacement".format(index))
         count = operation.get("count", 1)
         reason = operation.get("reason")
         if not isinstance(expected, str) or not expected or not isinstance(replacement, str):
@@ -198,9 +216,10 @@ def apply_plan(source, output, plan):
     elif not operations:
         raise ValueError("Plan contains neither text operations nor number_mapping")
 
-    if text == original:
+    if text == normalized_original:
         raise ValueError("Plan would not change the manuscript")
-    output_data = text.encode("utf-8")
+    output_text = text if newline_style == "lf" else text.replace("\n", "\r\n")
+    output_data = output_text.encode("utf-8")
     return output_data, {
         "transaction_schema_version": "1.0",
         "status": "applied",
@@ -208,6 +227,9 @@ def apply_plan(source, output, plan):
         "output_path": str(output.resolve()),
         "source_sha256": actual_hash,
         "output_sha256": sha256_bytes(output_data),
+        "source_newline": newline_style,
+        "output_newline": newline_style,
+        "newline_style_preserved": True,
         "operations": applied_operations,
         "number_mapping": {str(key): value for key, value in sorted(mapping.items())} if mapping else {},
         "citation_marker_changes": marker_changes,
